@@ -1,0 +1,23 @@
+# Copy to config.yml (git-ignored) or ~/.config/xuisub/config.yml.
+# url   - panel address including its base path, as opened in the browser,
+#         without the trailing /panel
+# token - admin API token: Settings -> Security -> API Token
+# sub_url (optional) - subscription base URL, if the one the panel reports
+#         is not reachable from outside
+
+main:
+  url: https://main.example.com:2053/basepath
+  token: "main-token"
+
+servers:
+  nl1:
+    url: https://nl1.example.com:2053/basepath
+    token: "nl1-token"
+  de1:
+    url: https://de1.example.com:2053/basepath
+    token: "de1-token"
+    sub_url: https://de1.example.com:2096/sub/
+
+groups:
+  private: [nl1, de1]
+  minimal: [de1]
