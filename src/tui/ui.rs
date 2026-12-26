@@ -7,9 +7,11 @@ use ratatui::{
 };
 
 use super::{
-    app::{App, Form, MENU, MenuItem, Screen},
+    app::{App, Form, MENU, MenuItem, Purpose, Screen},
     qr::Qr,
 };
+
+use xuisub::MAIN;
 
 /// Unavailable servers listed before the rest is summed up.
 const MAX_PROBLEMS: usize = 6;
@@ -70,6 +72,7 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
         Screen::Menu { selected } => {
             let items = MENU.map(|item| match item {
                 MenuItem::Add => ListItem::new("Add client"),
+                MenuItem::Link => ListItem::new("Add subscription for existing client"),
                 MenuItem::Edit => ListItem::new("Edit client (not implemented yet)".dim()),
                 MenuItem::Delete => ListItem::new("Delete client"),
                 MenuItem::Quit => ListItem::new("Quit"),
@@ -87,8 +90,41 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
             draw_list(frame, area, " Subscription group ".into(), items, *selected);
         }
         Screen::Form(form) => draw_form(frame, area, form),
-        Screen::ConfirmAdd { plan, yes } => {
-            let lines = vec![
+        Screen::Server { selected } => {
+            let names = app.manager.server_names();
+            let items = names
+                .map(|name| {
+                    let mut spans = vec![name.into()];
+                    if app.groups_with(name).is_empty() {
+                        spans.push("  not in any group".dim());
+                    }
+                    let mut statuses = app.statuses.iter();
+                    if statuses.any(|s| s.name == name && s.problem.is_some()) {
+                        spans.push("  unavailable".red());
+                    }
+                    ListItem::new(Line::from(spans))
+                })
+                .collect();
+            draw_list(frame, area, " Client's server ".into(), items, *selected);
+        }
+        Screen::LinkGroup {
+            client,
+            server,
+            selected,
+            ..
+        } => {
+            let groups = app.groups_with(server).into_iter();
+            let items = groups
+                .map(|name| {
+                    let servers = format!("  {}", app.manager.groups()[name].join(", "));
+                    ListItem::new(Line::from(vec![name.into(), servers.dim()]))
+                })
+                .collect();
+            let title = format!(" Subscription group for {} ", client.email);
+            draw_list(frame, area, title, items, *selected);
+        }
+        Screen::ConfirmAdd { plan, yes, .. } => {
+            let mut lines = vec![
                 field("Email", &plan.email),
                 field("Name", &plan.client.name),
                 field("Group", &plan.client.group),
@@ -96,7 +132,20 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
                 Line::default(),
                 buttons(*yes),
             ];
-            draw_text(frame, area, " Create this client? ", Style::new(), lines);
+            let mut title = " Create this client? ";
+            if !plan.existing.is_empty() {
+                title = " Create this subscription? ";
+                let missing = plan.servers.iter().filter(|s| !plan.existing.contains(s));
+                let create_on: Vec<_> = std::iter::once(MAIN)
+                    .chain(missing.map(String::as_str))
+                    .collect();
+                let details = [
+                    field("Already on", &plan.existing.join(", ")),
+                    field("Will be created on", &create_on.join(", ")),
+                ];
+                lines.splice(4..4, details);
+            }
+            draw_text(frame, area, title, Style::new(), lines);
         }
         Screen::Clients(list) => {
             let visible = list.visible();
@@ -105,8 +154,12 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
                 (false, "") => String::new(),
                 (false, filter) => format!(" /{filter} "),
             };
+            let action = match &list.purpose {
+                Purpose::Delete => "Delete client".into(),
+                Purpose::Link(server) => format!("Client on {server}"),
+            };
             let title = format!(
-                " Delete client ({}/{}) {filter}",
+                " {action} ({}/{}) {filter}",
                 visible.len(),
                 list.clients.len(),
             );
@@ -272,7 +325,9 @@ fn buttons(yes: bool) -> Line<'static> {
 fn help_text(app: &App) -> &'static str {
     match &app.screen {
         Screen::Menu { .. } => " j/k select  l/Enter open  r re-check servers  q quit",
-        Screen::Group { .. } => " j/k select  l/Enter next  h/Esc back",
+        Screen::Group { .. } | Screen::Server { .. } | Screen::LinkGroup { .. } => {
+            " j/k select  l/Enter next  h/Esc back"
+        }
         Screen::Form(_) => " Tab switch field  Enter next  Esc back",
         Screen::ConfirmAdd { .. } | Screen::ConfirmDelete { .. } => {
             " y yes  n/Esc no  h/l switch  Enter choose"
@@ -281,7 +336,7 @@ fn help_text(app: &App) -> &'static str {
             " Type to filter  Up/Down select  Enter apply  Esc clear"
         }
         Screen::Clients(_) => {
-            " j/k select  g/G first/last  Ctrl+D/U page  / filter  l/Enter delete  h/Esc back"
+            " j/k select  g/G first/last  Ctrl+D/U page  / filter  l/Enter choose  h/Esc back"
         }
         Screen::Busy { writing: true, .. } => " Quitting is disabled until this finishes",
         Screen::Busy { .. } => " Ctrl+C quit",

@@ -27,6 +27,15 @@ pub struct NewClient {
     pub name: String,
 }
 
+/// A subscription for a client that so far exists only on a pool server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewSubscription {
+    pub server: String,
+    pub email: String,
+    /// Must contain `server`.
+    pub group: String,
+}
+
 /// A validated addition with its generated identity, ready to be confirmed.
 #[derive(Debug, Clone, Serialize)]
 pub struct AddPlan {
@@ -34,6 +43,9 @@ pub struct AddPlan {
     pub email: String,
     pub sub_id: String,
     pub servers: Vec<String>,
+    /// Those of `servers` that already have this client. It is linked there as it
+    /// is, and never touched by a rollback.
+    pub existing: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +95,10 @@ impl Manager {
         })
     }
 
+    pub fn server_names(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.servers.keys().map(String::as_str)
+    }
+
     /// Group names with their servers, in config order.
     pub fn groups(&self) -> &IndexMap<String, Vec<String>> {
         &self.groups
@@ -104,12 +120,116 @@ impl Manager {
         self.main.clients().await.map_err(|e| server_error(MAIN, e))
     }
 
+    /// Clients of a pool server.
+    pub async fn list_server_clients(&self, server: &str) -> Result<Vec<Client>> {
+        let clients = self.server(server)?.clients().await;
+        clients.map_err(|e| server_error(server, e))
+    }
+
+    /// Plans a main panel subscription for an existing client of a pool server,
+    /// keeping its email, subscription ID and name. Servers of the group that lack
+    /// the client will get it. Only reads.
+    pub async fn plan_subscription(&self, request: NewSubscription) -> Result<AddPlan> {
+        let NewSubscription {
+            server,
+            email,
+            group,
+        } = request;
+        let servers = self.group(&group)?;
+        if !servers.contains(&server) {
+            return Err(Error::InvalidInput(format!(
+                "server {server:?} is not in group {group:?}"
+            )));
+        }
+        let clients = self.list_server_clients(&server).await?;
+        let client = clients
+            .into_iter()
+            .find(|c| c.email == email)
+            .ok_or_else(|| Error::InvalidInput(format!("{server} has no client {email:?}")))?;
+        if client.sub_id.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "{email} has no subscription ID on {server}"
+            )));
+        }
+        let existing = self.find_existing(servers, &email, &client.sub_id).await?;
+        Ok(AddPlan {
+            servers: servers.clone(),
+            existing,
+            sub_id: client.sub_id,
+            client: NewClient {
+                group,
+                tag: email.clone(),
+                name: client.comment,
+            },
+            email,
+        })
+    }
+
+    /// Returns which servers have this very client. Fails if main has it too, or if
+    /// another client occupies its email or subscription ID anywhere.
+    async fn find_existing(
+        &self,
+        servers: &[String],
+        email: &str,
+        sub_id: &str,
+    ) -> Result<Vec<String>> {
+        let panels = std::iter::once(Ok((MAIN, &self.main)))
+            .chain(servers.iter().map(|s| Ok((s.as_str(), self.server(s)?))))
+            .collect::<Result<Vec<_>>>()?;
+        let lists = join_all(panels.iter().map(|(_, panel)| panel.clients())).await;
+        let (mut unavailable, mut conflicts) = (Vec::new(), Vec::new());
+        let mut existing = Vec::new();
+        for ((name, _), clients) in panels.into_iter().zip(lists) {
+            let Some(clients) = keep_ok(name, clients, &mut unavailable) else {
+                continue;
+            };
+            for client in clients {
+                // Panels compare emails case-insensitively.
+                let same_email = client.email.to_lowercase() == email.to_lowercase();
+                let reason = match (same_email, client.sub_id == sub_id) {
+                    (false, false) => continue,
+                    (true, true) if name != MAIN => {
+                        existing.push(name.to_owned());
+                        continue;
+                    }
+                    (true, true) => format!("{email} already has a subscription"),
+                    (true, false) => {
+                        format!("{email} exists with a different subscription ID")
+                    }
+                    (false, true) => {
+                        format!("the subscription ID is already used by {}", client.email)
+                    }
+                };
+                conflicts.push(ServerFailure {
+                    server: name.to_owned(),
+                    reason,
+                });
+            }
+        }
+        if !unavailable.is_empty() {
+            Err(Error::Unavailable(unavailable))
+        } else if !conflicts.is_empty() {
+            Err(Error::Conflict(conflicts))
+        } else {
+            Ok(existing)
+        }
+    }
+
+    fn server(&self, name: &str) -> Result<&XuiClient> {
+        self.servers
+            .get(name)
+            .ok_or_else(|| Error::InvalidInput(format!("unknown server {name:?}")))
+    }
+
+    fn group(&self, name: &str) -> Result<&Vec<String>> {
+        self.groups
+            .get(name)
+            .ok_or_else(|| Error::InvalidInput(format!("unknown group {name:?}")))
+    }
+
     /// Validates the input and generates the client's identity. Sends nothing.
     pub fn plan_add(&self, client: NewClient) -> Result<AddPlan> {
-        let servers = self
-            .groups
-            .get(&client.group)
-            .ok_or_else(|| Error::InvalidInput(format!("unknown group {:?}", client.group)))?;
+        let servers = self.group(&client.group)?;
         let tag = client.tag.trim();
         if tag.is_empty() {
             return Err(Error::InvalidInput("tag is empty".into()));
@@ -125,6 +245,7 @@ impl Manager {
             email: format!("{tag}-{}", random_id(EMAIL_SUFFIX_LEN)),
             sub_id: random_id(SUB_ID_LEN),
             servers: servers.clone(),
+            existing: Vec::new(),
             client: NewClient {
                 tag: tag.to_owned(),
                 name: client.name.trim().to_owned(),
@@ -133,18 +254,15 @@ impl Manager {
         })
     }
 
-    /// Creates the client on every server of the group, then on the main panel
-    /// with links to all of them. On failure everything is rolled back.
+    /// Creates the client on every server of the plan that lacks it, then on the main
+    /// panel with links to all of them. On failure everything is rolled back.
     ///
     /// Must run to completion: dropping the future midway skips the rollback.
     pub async fn add_client(&self, plan: &AddPlan) -> Result<AddReport> {
         let pool = plan
             .servers
             .iter()
-            .map(|name| match self.servers.get(name) {
-                Some(panel) => Ok((name.as_str(), panel)),
-                None => Err(Error::InvalidInput(format!("unknown server {name:?}"))),
-            })
+            .map(|name| Ok((name.as_str(), self.server(name)?)))
             .collect::<Result<Vec<_>>>()?;
 
         let (main_info, pool_infos) = futures_util::join!(
@@ -169,8 +287,24 @@ impl Manager {
             _ => return Err(Error::Unavailable(failures)),
         };
 
-        let created = join_all(targets.iter().map(|t| t.create(plan))).await;
-        let mut attempts: Vec<Attempt> = targets.iter().zip(created).collect();
+        // A stale plan could make the rollback delete a client that was there before.
+        if !plan.existing.is_empty()
+            && self
+                .find_existing(&plan.servers, &plan.email, &plan.sub_id)
+                .await?
+                != plan.existing
+        {
+            return Err(Error::InvalidInput(
+                "clients on the servers have changed since the plan was made, try again".into(),
+            ));
+        }
+
+        let missing: Vec<_> = targets
+            .iter()
+            .filter(|t| !plan.existing.iter().any(|name| name == t.name))
+            .collect();
+        let created = join_all(missing.iter().map(|t| t.create(plan))).await;
+        let mut attempts: Vec<Attempt> = missing.into_iter().zip(created).collect();
         if attempts.iter().all(|(_, result)| result.is_ok()) {
             let result = create_on_main(&main, &targets, plan).await;
             attempts.push((&main, result));

@@ -11,5 +11,7 @@ pub mod xui;
 
 pub use config::{Config, PanelConfig};
 pub use error::{Error, Result, ServerFailure};
-pub use service::{AddPlan, AddReport, DeleteReport, MAIN, Manager, NewClient, ServerStatus};
+pub use service::{
+    AddPlan, AddReport, DeleteReport, MAIN, Manager, NewClient, NewSubscription, ServerStatus,
+};
 pub use xui::Client;

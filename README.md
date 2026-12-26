@@ -7,6 +7,10 @@ panel together with the servers behind its external subscriptions.
   the main panel, with each server attached as an external subscription. If any
   step fails, everything is rolled back.
   The new subscription URL is shown with a QR code (needs about 80x24).
+- **Add subscription for existing client**: takes a client that already exists on a
+  server and creates a main panel subscription for it, with the same email,
+  subscription ID and name. Servers of the chosen group that lack the client get it
+  too (without limits); where it exists it is left as it is, also on rollback.
 - **Delete**: removes the client from all configured servers, then from main. If a
   server fails, the client stays on main so the deletion can be repeated.
 
@@ -51,6 +55,6 @@ Arrow keys, Enter and Esc work everywhere. Vim keys work outside of text input:
 ## Code
 
 `src/lib.rs` is a UI-independent library: `Config` → `Manager` with `check_servers`,
-`list_clients`, `plan_add`, `add_client` and `delete_client`. The TUI in `src/tui` is one
+`list_clients`, `list_server_clients`, `plan_add`, `plan_subscription`, `add_client` and `delete_client`. The TUI in `src/tui` is one
 front end for it. Run `add_client` to completion (e.g. in a spawned task), since
 dropping it midway skips the rollback.

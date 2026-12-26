@@ -3,7 +3,7 @@ use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{any, body_json, header, method, path},
 };
-use xuisub::{AddPlan, Client, Config, Error, Manager, NewClient};
+use xuisub::{AddPlan, Client, Config, Error, Manager, NewClient, NewSubscription};
 
 const API: &str = "/base/panel/api";
 
@@ -364,4 +364,123 @@ async fn plan_validates_input() {
     assert!(one.email.starts_with("alex-") && one.email.len() == 11);
     assert_eq!(one.sub_id.len(), 16);
     assert!(one.email != two.email && one.sub_id != two.sub_id);
+}
+
+fn link(group: &str) -> NewSubscription {
+    NewSubscription {
+        server: "a".into(),
+        email: "old".into(),
+        group: group.into(),
+    }
+}
+
+/// "old" exists on a, but not on b and main.
+async fn setup_link() -> Setup {
+    let s = setup().await;
+    deletable(&s.a, "old", "sub1").await;
+    for server in [&s.main, &s.b] {
+        on(server, "GET", "/clients/list", ok(Value::Null)).await;
+        on(server, "POST", "/clients/add", ok(Value::Null)).await;
+    }
+    s
+}
+
+#[tokio::test]
+async fn link_keeps_identity_and_creates_only_where_missing() {
+    let s = setup_link().await;
+    let plan = s.manager.plan_subscription(link("both")).await.unwrap();
+    assert_eq!(
+        (&*plan.email, &*plan.sub_id, &*plan.client.name),
+        ("old", "sub1", "Alex K")
+    );
+    assert_eq!(plan.existing, ["a"]);
+    let links = json!({ "externalLinks": [
+        { "kind": "subscription", "value": "http://a.test/sub/sub1", "remark": "a" },
+        { "kind": "subscription", "value": "http://b.test/sub/sub1", "remark": "b" },
+    ]});
+    Mock::given(path(format!("{API}/clients/old/externalLinks")))
+        .and(body_json(&links))
+        .respond_with(ok(Value::Null))
+        .expect(1)
+        .mount(&s.main)
+        .await;
+    let report = s.manager.add_client(&plan).await.unwrap();
+    assert_eq!(report.subscription_url, "http://main.test/sub/sub1");
+    assert!(writes(&s.a).await.is_empty());
+    assert_eq!(writes(&s.b).await, ["/clients/add"]);
+}
+
+#[tokio::test]
+async fn link_rollback_never_touches_the_existing_client() {
+    let s = setup_link().await;
+    let plan = s.manager.plan_subscription(link("both")).await.unwrap();
+    let route = "/clients/old/externalLinks";
+    on(&s.main, "POST", route, refused("bad link")).await;
+    let error = s.manager.add_client(&plan).await.unwrap_err();
+    assert!(matches!(error, Error::AddFailed { .. }), "{error}");
+    assert!(writes(&s.a).await.is_empty());
+}
+
+#[tokio::test]
+async fn link_refuses_stale_plan() {
+    let s = setup_link().await;
+    let plan = s.manager.plan_subscription(link("both")).await.unwrap();
+    // Someone creates the client on b before the plan is confirmed.
+    s.b.reset().await;
+    let options = json!([{ "id": 1, "protocol": "vless" }]);
+    on(&s.b, "GET", "/inbounds/options", ok(options)).await;
+    let settings = json!({ "subEnable": true, "subURI": "http://b.test/sub/" });
+    on(&s.b, "POST", "/setting/defaultSettings", ok(settings)).await;
+    deletable(&s.b, "old", "sub1").await;
+    let error = s.manager.add_client(&plan).await.unwrap_err();
+    assert!(error.to_string().contains("changed"), "{error}");
+    for server in [&s.main, &s.a, &s.b] {
+        assert!(writes(server).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn link_reports_conflicts() {
+    let s = setup().await;
+    deletable(&s.a, "old", "sub1").await;
+    on(
+        &s.main,
+        "GET",
+        "/clients/list",
+        ok(json!([row("old", "sub1")])),
+    )
+    .await;
+    let others = json!([row("OLD", "sub2"), row("new", "sub1")]);
+    on(&s.b, "GET", "/clients/list", ok(others)).await;
+    let error = s.manager.plan_subscription(link("both")).await.unwrap_err();
+    let Error::Conflict(conflicts) = error else {
+        panic!("{error}")
+    };
+    assert_eq!(names(&conflicts), ["main", "b", "b"]);
+    assert!(conflicts[0].reason.contains("already has a subscription"));
+    assert!(conflicts[1].reason.contains("different subscription ID"));
+    assert!(conflicts[2].reason.contains("used by new"));
+}
+
+#[tokio::test]
+async fn link_validates_input() {
+    let s = setup().await;
+    deletable(&s.a, "old", "").await;
+    let error = |request| async { s.manager.plan_subscription(request).await.unwrap_err() };
+    let from_b = NewSubscription {
+        server: "b".into(),
+        ..link("only-a")
+    };
+    assert!(error(from_b).await.to_string().contains("not in group"));
+    let unknown = NewSubscription {
+        email: "nobody".into(),
+        ..link("both")
+    };
+    assert!(error(unknown).await.to_string().contains("no client"));
+    assert!(
+        error(link("both"))
+            .await
+            .to_string()
+            .contains("no subscription ID")
+    );
 }

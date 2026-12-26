@@ -5,12 +5,15 @@ use std::sync::Arc;
 use super::qr::Qr;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use xuisub::{
-    AddPlan, AddReport, Client, DeleteReport, Error, MAIN, Manager, NewClient, ServerStatus,
+    AddPlan, AddReport, Client, DeleteReport, Error, MAIN, Manager, NewClient, NewSubscription,
+    ServerStatus,
 };
 
 pub enum Task {
     Check,
     List,
+    ListServer(String),
+    PlanLink(NewSubscription),
     Add(AddPlan),
     Delete(Client),
 }
@@ -18,6 +21,7 @@ pub enum Task {
 pub enum Message {
     Checked(Vec<ServerStatus>),
     Listed(xuisub::Result<Vec<Client>>),
+    Planned(xuisub::Result<AddPlan>),
     Added(AddPlan, xuisub::Result<AddReport>),
     Deleted(DeleteReport),
     Crashed(String),
@@ -26,13 +30,15 @@ pub enum Message {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuItem {
     Add,
+    Link,
     Edit,
     Delete,
     Quit,
 }
 
-pub const MENU: [MenuItem; 4] = [
+pub const MENU: [MenuItem; 5] = [
     MenuItem::Add,
+    MenuItem::Link,
     MenuItem::Edit,
     MenuItem::Delete,
     MenuItem::Quit,
@@ -47,8 +53,17 @@ pub struct Form {
     pub error: Option<String>,
 }
 
+/// What a client is being selected for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Purpose {
+    Delete,
+    /// Subscription for a client of this server.
+    Link(String),
+}
+
 #[derive(Debug)]
 pub struct ClientList {
+    pub purpose: Purpose,
     pub clients: Vec<Client>,
     pub filter: String,
     /// Typing edits the filter instead of navigating.
@@ -57,6 +72,16 @@ pub struct ClientList {
 }
 
 impl ClientList {
+    fn new(purpose: Purpose, clients: Vec<Client>) -> Self {
+        Self {
+            purpose,
+            clients,
+            filter: String::new(),
+            filtering: false,
+            selected: 0,
+        }
+    }
+
     pub fn visible(&self) -> Vec<&Client> {
         let needle = self.filter.to_lowercase();
         self.clients
@@ -83,9 +108,21 @@ pub enum Screen {
         selected: usize,
     },
     Form(Form),
+    /// Server whose client gets a subscription.
+    Server {
+        selected: usize,
+    },
+    /// Group for the subscription of an existing client.
+    LinkGroup {
+        client: Client,
+        server: String,
+        list: ClientList,
+        selected: usize,
+    },
     ConfirmAdd {
         plan: AddPlan,
         yes: bool,
+        back: Box<Screen>,
     },
     Clients(ClientList),
     ConfirmDelete {
@@ -97,6 +134,8 @@ pub enum Screen {
     Busy {
         label: &'static str,
         writing: bool,
+        /// Where to go if the task fails.
+        back: Box<Screen>,
     },
     Result {
         ok: bool,
@@ -165,13 +204,10 @@ impl App {
                     KeyCode::Char('q') => self.quit = true,
                     KeyCode::Enter | KeyCode::Char('l') => match MENU[selected] {
                         MenuItem::Add => return (Screen::Group { selected: 0 }, None),
+                        MenuItem::Link => return (Screen::Server { selected: 0 }, None),
                         MenuItem::Edit => {}
                         MenuItem::Delete => {
-                            let busy = Screen::Busy {
-                                label: "Loading clients",
-                                writing: false,
-                            };
-                            return (busy, Some(Task::List));
+                            return (loading(HOME), Some(Task::List));
                         }
                         MenuItem::Quit => self.quit = true,
                     },
@@ -191,13 +227,68 @@ impl App {
                 }
             },
             Screen::Form(form) => self.edit_form(form, key),
-            Screen::ConfirmAdd { plan, yes } => match confirm(yes, key) {
-                Choice::Undecided(yes) => Screen::ConfirmAdd { plan, yes },
-                Choice::No => Screen::Form(form_of(&plan)),
+            Screen::Server { mut selected } => match key {
+                KeyCode::Esc | KeyCode::Char('h') => HOME,
+                KeyCode::Enter | KeyCode::Char('l') => {
+                    let server = self.manager.server_names().nth(selected);
+                    match server.map(str::to_owned) {
+                        Some(server) if !self.groups_with(&server).is_empty() => {
+                            let busy = loading(Screen::Server { selected });
+                            return (busy, Some(Task::ListServer(server)));
+                        }
+                        _ => Screen::Server { selected },
+                    }
+                }
+                _ => {
+                    move_selection(&mut selected, self.manager.server_names().len(), key);
+                    Screen::Server { selected }
+                }
+            },
+            Screen::LinkGroup {
+                client,
+                server,
+                list,
+                mut selected,
+            } => {
+                let groups = self.groups_with(&server);
+                let request = match key {
+                    KeyCode::Esc | KeyCode::Char('h') => return (Screen::Clients(list), None),
+                    KeyCode::Enter | KeyCode::Char('l') => {
+                        groups.get(selected).map(|group| NewSubscription {
+                            server: server.clone(),
+                            email: client.email.clone(),
+                            group: (*group).to_owned(),
+                        })
+                    }
+                    _ => {
+                        move_selection(&mut selected, groups.len(), key);
+                        None
+                    }
+                };
+                let screen = Screen::LinkGroup {
+                    client,
+                    server,
+                    list,
+                    selected,
+                };
+                if let Some(request) = request {
+                    let busy = Screen::Busy {
+                        label: "Looking for the client on all servers",
+                        writing: false,
+                        back: Box::new(screen),
+                    };
+                    return (busy, Some(Task::PlanLink(request)));
+                }
+                screen
+            }
+            Screen::ConfirmAdd { plan, yes, back } => match confirm(yes, key) {
+                Choice::Undecided(yes) => Screen::ConfirmAdd { plan, yes, back },
+                Choice::No => *back,
                 Choice::Yes => {
                     let busy = Screen::Busy {
                         label: "Creating client",
                         writing: true,
+                        back,
                     };
                     return (busy, Some(Task::Add(plan)));
                 }
@@ -216,19 +307,31 @@ impl App {
                 Screen::Clients(list)
             }
             Screen::Clients(mut list) => match key {
-                KeyCode::Esc | KeyCode::Char('h') => HOME,
+                KeyCode::Esc | KeyCode::Char('h') => match &list.purpose {
+                    Purpose::Delete => HOME,
+                    Purpose::Link(server) => Screen::Server {
+                        selected: self.server_index(server),
+                    },
+                },
                 KeyCode::Char('/') => {
                     list.filtering = true;
                     Screen::Clients(list)
                 }
                 KeyCode::Enter | KeyCode::Char('l') => {
-                    match list.visible().get(list.selected).copied().cloned() {
-                        Some(client) => Screen::ConfirmDelete {
+                    let client = list.visible().get(list.selected).copied().cloned();
+                    match (client, list.purpose.clone()) {
+                        (Some(client), Purpose::Delete) => Screen::ConfirmDelete {
                             client,
                             list,
                             yes: false,
                         },
-                        None => Screen::Clients(list),
+                        (Some(client), Purpose::Link(server)) => Screen::LinkGroup {
+                            client,
+                            server,
+                            list,
+                            selected: 0,
+                        },
+                        (None, _) => Screen::Clients(list),
                     }
                 }
                 _ => {
@@ -243,6 +346,7 @@ impl App {
                     let busy = Screen::Busy {
                         label: "Deleting client",
                         writing: true,
+                        back: Box::new(HOME),
                     };
                     return (busy, Some(Task::Delete(client)));
                 }
@@ -252,6 +356,20 @@ impl App {
             result @ Screen::Result { .. } => result,
         };
         (next, None)
+    }
+
+    /// Groups that contain the server.
+    pub fn groups_with(&self, server: &str) -> Vec<&str> {
+        let groups = self.manager.groups().iter();
+        groups
+            .filter(|(_, servers)| servers.iter().any(|s| s == server))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    fn server_index(&self, server: &str) -> usize {
+        let mut names = self.manager.server_names();
+        names.position(|name| name == server).unwrap_or_default()
     }
 
     fn group_name(&self, index: usize) -> String {
@@ -276,7 +394,16 @@ impl App {
                     name: form.name.clone(),
                 };
                 match self.manager.plan_add(client) {
-                    Ok(plan) => return Screen::ConfirmAdd { plan, yes: true },
+                    Ok(plan) => {
+                        return Screen::ConfirmAdd {
+                            plan,
+                            yes: true,
+                            back: Box::new(Screen::Form(Form {
+                                on_name: false,
+                                ..form
+                            })),
+                        };
+                    }
                     Err(e) => {
                         form.error = Some(e.to_string());
                         form.on_name = false;
@@ -298,25 +425,43 @@ impl App {
     }
 
     pub fn on_message(&mut self, message: Message) {
+        if let Message::Checked(statuses) = message {
+            self.statuses = statuses;
+            self.checking = false;
+            return;
+        }
+        // Everything else answers the task that the busy screen waits for.
+        let back = match std::mem::replace(&mut self.screen, HOME) {
+            Screen::Busy { back, .. } => *back,
+            other => other,
+        };
         self.screen = match message {
-            Message::Checked(statuses) => {
-                self.statuses = statuses;
-                self.checking = false;
-                return;
-            }
+            Message::Checked(_) => unreachable!("handled above"),
             Message::Listed(Ok(mut clients)) => {
                 clients.sort_by_key(|c| c.email.to_lowercase());
-                Screen::Clients(ClientList {
-                    clients,
-                    filter: String::new(),
-                    filtering: false,
-                    selected: 0,
-                })
+                let purpose = match back {
+                    Screen::Server { selected } => {
+                        let server = self.manager.server_names().nth(selected);
+                        Purpose::Link(server.unwrap_or_default().to_owned())
+                    }
+                    _ => Purpose::Delete,
+                };
+                Screen::Clients(ClientList::new(purpose, clients))
             }
-            Message::Listed(Err(e)) => failed("Could not load clients", vec![e.to_string()], HOME),
-            Message::Added(_, Ok(report)) => Screen::Result {
+            Message::Listed(Err(e)) => failed("Could not load clients", vec![e.to_string()], back),
+            Message::Planned(Ok(plan)) => Screen::ConfirmAdd {
+                plan,
+                yes: true,
+                back: Box::new(back),
+            },
+            Message::Planned(Err(e)) => failed("Can't add a subscription", explain(&e, ""), back),
+            Message::Added(plan, Ok(report)) => Screen::Result {
                 ok: true,
-                title: "Client created",
+                title: if plan.existing.is_empty() {
+                    "Client created"
+                } else {
+                    "Subscription created"
+                },
                 lines: vec![
                     format!("Email: {}", report.email),
                     format!("Servers: {}", report.servers.join(", ")),
@@ -327,11 +472,9 @@ impl App {
                 qr: Qr::new(&report.subscription_url),
                 next: Box::new(HOME),
             },
-            Message::Added(plan, Err(e)) => failed(
-                "Client was not created",
-                explain(&plan, &e),
-                Screen::Form(form_of(&plan)),
-            ),
+            Message::Added(plan, Err(e)) => {
+                failed("Client was not created", explain(&e, &plan.email), back)
+            }
             Message::Deleted(report) => deleted(report),
             Message::Crashed(reason) => {
                 self.checking = false;
@@ -351,7 +494,7 @@ fn failed(title: &'static str, lines: Vec<String>, next: Screen) -> Screen {
     }
 }
 
-fn explain(plan: &AddPlan, error: &Error) -> Vec<String> {
+fn explain(error: &Error, email: &str) -> Vec<String> {
     let list = |failures: &[xuisub::ServerFailure]| -> Vec<String> {
         failures.iter().map(|f| format!("- {f}")).collect()
     };
@@ -359,6 +502,11 @@ fn explain(plan: &AddPlan, error: &Error) -> Vec<String> {
         Error::Unavailable(failures) => {
             let mut lines = vec!["Nothing was changed. Unavailable servers:".into()];
             lines.extend(list(failures));
+            lines
+        }
+        Error::Conflict(conflicts) => {
+            let mut lines = vec!["Nothing was changed. Conflicting clients:".into()];
+            lines.extend(list(conflicts));
             lines
         }
         Error::AddFailed {
@@ -371,8 +519,7 @@ fn explain(plan: &AddPlan, error: &Error) -> Vec<String> {
                 lines.push("All changes were rolled back.".into());
             } else {
                 lines.push(format!(
-                    "Rollback failed. Check these servers for {} and delete it by hand:",
-                    plan.email
+                    "Rollback failed. Check these servers for {email} and delete it by hand:"
                 ));
                 lines.extend(list(not_cleaned));
             }
@@ -413,12 +560,11 @@ fn deleted(report: DeleteReport) -> Screen {
     }
 }
 
-fn form_of(plan: &AddPlan) -> Form {
-    Form {
-        group: plan.client.group.clone(),
-        tag: plan.client.tag.clone(),
-        name: plan.client.name.clone(),
-        ..Form::default()
+fn loading(back: Screen) -> Screen {
+    Screen::Busy {
+        label: "Loading clients",
+        writing: false,
+        back: Box::new(back),
     }
 }
 
@@ -534,6 +680,41 @@ pub mod tests {
     }
 
     #[test]
+    fn link_flow() {
+        let mut app = app();
+        // Second server, de1, is in both groups.
+        type_text(&mut app, "jlj");
+        let Some(Task::ListServer(server)) = press(&mut app, KeyCode::Enter) else {
+            panic!("{:?}", app.screen)
+        };
+        assert_eq!(server, "de1");
+        app.on_message(Message::Listed(Ok(vec![client("ann-1", "Ann")])));
+        type_text(&mut app, "lj");
+        let Some(Task::PlanLink(request)) = press(&mut app, KeyCode::Enter) else {
+            panic!("{:?}", app.screen)
+        };
+        assert_eq!(
+            (&*request.server, &*request.email, &*request.group),
+            ("de1", "ann-1", "minimal")
+        );
+
+        // A failure returns to the group selection, and back leads through the steps.
+        app.on_message(Message::Planned(Err(Error::Conflict(Vec::new()))));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.screen, Screen::LinkGroup { selected: 1, .. }));
+        type_text(&mut app, "h");
+        assert!(matches!(app.screen, Screen::Clients(_)));
+        type_text(&mut app, "h");
+        assert!(matches!(app.screen, Screen::Server { selected: 1 }));
+
+        // The first server is only in one group.
+        type_text(&mut app, "kl");
+        app.on_message(Message::Listed(Ok(vec![client("bob-1", "Bob")])));
+        type_text(&mut app, "lj");
+        assert!(matches!(app.screen, Screen::LinkGroup { selected: 0, .. }));
+    }
+
+    #[test]
     fn invalid_tag_stays_on_form() {
         let mut app = app();
         press(&mut app, KeyCode::Enter);
@@ -547,8 +728,7 @@ pub mod tests {
     #[test]
     fn delete_flow_filters_and_defaults_to_no() {
         let mut app = app();
-        press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Down);
+        type_text(&mut app, "jjj");
         assert!(matches!(press(&mut app, KeyCode::Enter), Some(Task::List)));
         let clients = vec![client("zed-1", "Bob"), client("ann-1", "Ann")];
         app.on_message(Message::Listed(Ok(clients)));
@@ -622,9 +802,9 @@ pub mod tests {
     #[test]
     fn edit_is_disabled_and_check_runs_once() {
         let mut app = app();
-        press(&mut app, KeyCode::Down);
+        type_text(&mut app, "jj");
         assert!(press(&mut app, KeyCode::Enter).is_none());
-        assert!(matches!(app.screen, Screen::Menu { selected: 1 }));
+        assert!(matches!(app.screen, Screen::Menu { selected: 2 }));
         assert!(matches!(
             press(&mut app, KeyCode::Char('r')),
             Some(Task::Check)

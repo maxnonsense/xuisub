@@ -53,6 +53,9 @@ pub enum Error {
     /// Preflight failed; nothing was written anywhere.
     #[error("servers unavailable, nothing was changed: {}", join(.0))]
     Unavailable(Vec<ServerFailure>),
+    /// Clients found on these servers rule out the request; nothing was written.
+    #[error("not possible, nothing was changed: {}", join(.0))]
+    Conflict(Vec<ServerFailure>),
     /// Creation failed and was rolled back, except on the `not_cleaned` servers.
     #[error("client was not created: {}{}", join(.causes), leftovers(.not_cleaned))]
     AddFailed {

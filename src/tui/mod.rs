@@ -58,6 +58,8 @@ async fn perform(manager: Arc<Manager>, task: Task) -> Message {
     match task {
         Task::Check => Message::Checked(manager.check_servers().await),
         Task::List => Message::Listed(manager.list_clients().await),
+        Task::ListServer(server) => Message::Listed(manager.list_server_clients(&server).await),
+        Task::PlanLink(request) => Message::Planned(manager.plan_subscription(request).await),
         Task::Add(plan) => {
             let result = manager.add_client(&plan).await;
             Message::Added(plan, result)
