@@ -27,6 +27,21 @@ pub struct NewClient {
     pub name: String,
 }
 
+/// Several clients to create in one group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewClients {
+    pub group: String,
+    pub clients: Vec<NewPerson>,
+}
+
+/// Tag and name as in [`NewClient`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewPerson {
+    pub tag: String,
+    #[serde(default)]
+    pub name: String,
+}
+
 /// A subscription for a client that so far exists only on a pool server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewSubscription {
@@ -126,6 +141,14 @@ impl BulkOutcome {
     }
 }
 
+/// A client of the main panel with its subscription link.
+#[derive(Debug, Clone, Serialize)]
+pub struct Subscription {
+    pub client: Client,
+    /// `None` if the client has no subscription ID.
+    pub url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AddReport {
     pub email: String,
@@ -198,6 +221,18 @@ impl Manager {
         self.main.clients().await.map_err(|e| server_error(MAIN, e))
     }
 
+    /// Clients of the main panel with their subscription links. Only reads, and
+    /// doesn't need the pool servers.
+    pub async fn list_subscriptions(&self) -> Result<Vec<Subscription>> {
+        let (info, clients) = futures_util::try_join!(self.main.probe(), self.main.clients())
+            .map_err(|e| server_error(MAIN, e))?;
+        let subscriptions = clients.into_iter().map(|client| Subscription {
+            url: (!client.sub_id.is_empty()).then(|| info.subscription_url(&client.sub_id)),
+            client,
+        });
+        Ok(subscriptions.collect())
+    }
+
     /// Clients of a pool server.
     pub async fn list_server_clients(&self, server: &str) -> Result<Vec<Client>> {
         let clients = self.server(server)?.clients().await;
@@ -226,6 +261,40 @@ impl Manager {
         }
         let existing = self.find_existing(servers, &email, &client.sub_id).await?;
         Ok(link_plan(&group, servers, client, existing))
+    }
+
+    /// Like [`Self::plan_add`] for several clients, to be created by
+    /// [`Self::add_subscriptions`]. Items keep the order of the request.
+    pub fn plan_clients(&self, request: NewClients) -> Result<BulkPlan> {
+        let NewClients { group, clients } = request;
+        let servers = self.group(&group)?.clone();
+        if clients.is_empty() {
+            return Err(Error::InvalidInput("no clients entered".into()));
+        }
+        let items = clients
+            .into_iter()
+            .enumerate()
+            .map(|(i, NewPerson { tag, name })| {
+                let problem = format!("client {} ({tag:?})", i + 1);
+                let plan = self
+                    .plan_add(NewClient {
+                        group: group.clone(),
+                        tag,
+                        name,
+                    })
+                    .map_err(|e| Error::InvalidInput(format!("{problem}: {e}")))?;
+                Ok(BulkItem {
+                    email: plan.email.clone(),
+                    name: plan.client.name.clone(),
+                    state: BulkState::Ready(plan),
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(BulkPlan {
+            group,
+            servers,
+            items,
+        })
     }
 
     /// Plans subscriptions for several clients of a server. A problem with one
@@ -285,7 +354,7 @@ impl Manager {
         })
     }
 
-    /// Creates the planned subscriptions one client at a time. A failed client is
+    /// Creates the planned clients and subscriptions one client at a time. A failed client is
     /// rolled back and the next one tried, unless a server stopped responding.
     ///
     /// `on_progress` is called before each creation and can end the run there. As

@@ -7,14 +7,19 @@ panel together with the servers behind its external subscriptions.
   the main panel, with each server attached as an external subscription. If any
   step fails, everything is rolled back.
   The new subscription URL is shown with a QR code (needs about 80x24).
+- **Add clients in bulk**: the same for a typed or pasted list with one client per
+  line: the tag, then an optional name. Clients are created one after another, and a
+  failed one is rolled back on its own. Those not created are offered again.
 - **Add subscription for existing client**: takes a client that already exists on a
   server and creates a main panel subscription for it, with the same email,
   subscription ID and name. Servers of the chosen group that lack the client get it
   too (without limits); where it exists it is left as it is, also on rollback.
 - **Add subscriptions in bulk**: the same for any number of clients of one server.
   Clients that already have a subscription on main are not changed, and their link is
-  shown, so running it again is a way to see the links and QR codes later. Nothing is
-  saved to disk.
+  shown. Nothing is saved to disk.
+- **Show links of existing clients**: lists the clients of main and shows the
+  subscription link and QR code of the selected one. Changes nothing, and works while
+  other servers are down.
 - **Delete**: removes the client from all configured servers, then from main. If a
   server fails, the client stays on main so the deletion can be repeated.
 
@@ -47,6 +52,7 @@ Arrow keys, Enter and Esc work everywhere. Vim keys work outside of text input:
 | `l` / `h` | open / back; in dialogs, move to No / Yes |
 | `/` | filter the client list (Enter applies, Esc clears) |
 | `Space` / `a` | in bulk selection: mark a client / all visible enabled ones |
+| `Tab` | in the list of new clients: continue (Enter starts a new line) |
 | `y` / `n` | answer a dialog |
 | `r` / `q` | re-check servers / quit, in the menu |
 
@@ -60,7 +66,7 @@ Arrow keys, Enter and Esc work everywhere. Vim keys work outside of text input:
 ## Code
 
 `src/lib.rs` is a UI-independent library: `Config` → `Manager` with `check_servers`,
-`list_clients`, `list_server_clients`, `plan_add`, `plan_subscription`, `add_client`,
-`plan_subscriptions`, `add_subscriptions` and `delete_client`. The TUI in `src/tui` is
+`list_clients`, `list_subscriptions`, `list_server_clients`, `plan_add`, `plan_subscription`, `add_client`,
+`plan_clients`, `plan_subscriptions`, `add_subscriptions` and `delete_client`. The TUI in `src/tui` is
 one front end for it. Run `add_client` and `add_subscriptions` to completion (e.g. in a
 spawned task), since dropping them midway skips the rollback.

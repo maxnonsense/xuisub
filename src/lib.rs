@@ -13,6 +13,7 @@ pub use config::{Config, PanelConfig};
 pub use error::{Error, Result, ServerFailure};
 pub use service::{
     AddPlan, AddReport, BulkItem, BulkOutcome, BulkPlan, BulkProgress, BulkRequest, BulkResult,
-    BulkState, DeleteReport, MAIN, Manager, NewClient, NewSubscription, ServerStatus,
+    BulkState, DeleteReport, MAIN, Manager, NewClient, NewClients, NewPerson, NewSubscription,
+    ServerStatus, Subscription,
 };
 pub use xui::Client;

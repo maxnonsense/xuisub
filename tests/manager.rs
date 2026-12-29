@@ -7,7 +7,7 @@ use wiremock::{
 };
 use xuisub::{
     AddPlan, BulkOutcome, BulkPlan, BulkRequest, BulkResult, BulkState, Client, Config, Error,
-    Manager, NewClient, NewSubscription,
+    Manager, NewClient, NewClients, NewPerson, NewSubscription,
 };
 
 const API: &str = "/base/panel/api";
@@ -707,4 +707,71 @@ async fn bulk_plan_needs_all_servers() {
         matches!(&error, Error::Unavailable(f) if names(f) == ["b"]),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn bulk_creates_new_clients() {
+    let s = setup().await;
+    let person = |tag: &str, name: &str| NewPerson {
+        tag: tag.into(),
+        name: name.into(),
+    };
+    let request = |clients| NewClients {
+        group: "both".into(),
+        clients,
+    };
+    let plan = |clients| s.manager.plan_clients(request(clients));
+    assert!(plan(vec![]).is_err());
+    let error = plan(vec![person("ok", ""), person("a/b", "")]).unwrap_err();
+    assert!(error.to_string().contains("client 2 (\"a/b\")"), "{error}");
+
+    let plan = plan(vec![
+        person("ann", "Ann A"),
+        person("ann", ""),
+        person("bob", ""),
+    ])
+    .unwrap();
+    for server in [&s.main, &s.a, &s.b] {
+        on(server, "GET", "/clients/list", ok(Value::Null)).await;
+        on(server, "POST", "/clients/add", ok(Value::Null)).await;
+    }
+    // The second one can't be linked and is rolled back.
+    for (item, response) in
+        plan.items
+            .iter()
+            .zip([ok(Value::Null), refused("bad"), ok(Value::Null)])
+    {
+        let links = format!("/clients/{}/externalLinks", item.email);
+        on(&s.main, "POST", &links, response).await;
+    }
+    let results = run(&s, &plan).await;
+    let has_link: Vec<_> = results.iter().map(|r| r.outcome.url().is_some()).collect();
+    assert_eq!(has_link, [true, false, true]);
+    assert!(results[0].email.starts_with("ann-") && results[0].email != results[1].email);
+    for server in [&s.a, &s.b] {
+        assert_eq!(writes(server).await, ["/clients/add"; 3]);
+    }
+}
+
+#[tokio::test]
+async fn subscriptions_are_listed_from_main_alone() {
+    let s = setup().await;
+    let rows = json!([row("alex-1", "s1"), row("no-sub", "")]);
+    on(&s.main, "GET", "/clients/list", ok(rows)).await;
+    let list = s.manager.list_subscriptions().await.unwrap();
+    let links: Vec<_> = list
+        .iter()
+        .map(|s| (&*s.client.email, s.url.as_deref()))
+        .collect();
+    assert_eq!(
+        links,
+        [
+            ("alex-1", Some("http://main.test/sub/s1")),
+            ("no-sub", None)
+        ]
+    );
+    assert!(writes(&s.main).await.is_empty());
+    for server in [&s.a, &s.b] {
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
 }
