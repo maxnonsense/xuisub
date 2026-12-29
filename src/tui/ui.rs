@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -11,7 +13,7 @@ use super::{
     qr::Qr,
 };
 
-use xuisub::MAIN;
+use xuisub::{BulkOutcome, BulkPlan, BulkResult, BulkState, MAIN};
 
 /// Unavailable servers listed before the rest is summed up.
 const MAX_PROBLEMS: usize = 6;
@@ -19,7 +21,7 @@ const MAX_PROBLEMS: usize = 6;
 pub fn draw(frame: &mut Frame, app: &App) {
     let status = status_lines(app);
     let status_height = match app.screen {
-        Screen::Result { qr: Some(_), .. } => 0, // the code needs the space
+        Screen::Result { qr: Some(_), .. } | Screen::BulkResults { detail: true, .. } => 0, // the code needs the space
         _ => status.len() as u16 + 2,
     };
     let [status_area, body, help] = Layout::vertical([
@@ -73,6 +75,7 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
             let items = MENU.map(|item| match item {
                 MenuItem::Add => ListItem::new("Add client"),
                 MenuItem::Link => ListItem::new("Add subscription for existing client"),
+                MenuItem::Bulk => ListItem::new("Add subscriptions in bulk"),
                 MenuItem::Edit => ListItem::new("Edit client (not implemented yet)".dim()),
                 MenuItem::Delete => ListItem::new("Delete client"),
                 MenuItem::Quit => ListItem::new("Quit"),
@@ -90,7 +93,7 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
             draw_list(frame, area, " Subscription group ".into(), items, *selected);
         }
         Screen::Form(form) => draw_form(frame, area, form),
-        Screen::Server { selected } => {
+        Screen::Server { selected, .. } => {
             let names = app.manager.server_names();
             let items = names
                 .map(|name| {
@@ -105,10 +108,16 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
                     ListItem::new(Line::from(spans))
                 })
                 .collect();
-            draw_list(frame, area, " Client's server ".into(), items, *selected);
+            draw_list(
+                frame,
+                area,
+                " Server of the existing clients ".into(),
+                items,
+                *selected,
+            );
         }
         Screen::LinkGroup {
-            client,
+            clients,
             server,
             selected,
             ..
@@ -120,7 +129,10 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
                     ListItem::new(Line::from(vec![name.into(), servers.dim()]))
                 })
                 .collect();
-            let title = format!(" Subscription group for {} ", client.email);
+            let title = match clients.as_slice() {
+                [client] => format!(" Subscription group for {} ", client.email),
+                _ => format!(" Subscription group for {} clients ", clients.len()),
+            };
             draw_list(frame, area, title, items, *selected);
         }
         Screen::ConfirmAdd { plan, yes, .. } => {
@@ -147,6 +159,23 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
             }
             draw_text(frame, area, title, Style::new(), lines);
         }
+        Screen::ConfirmBulk {
+            plan,
+            yes,
+            selected,
+            ..
+        } => draw_confirm_bulk(frame, area, plan, *yes, *selected),
+        Screen::BulkResults {
+            results,
+            selected,
+            detail,
+        } => match results.get(*selected) {
+            Some(result) if *detail => {
+                let position = format!("{}/{}", selected + 1, results.len());
+                draw_bulk_detail(frame, area, result, &position);
+            }
+            _ => draw_bulk_results(frame, area, results, *selected),
+        },
         Screen::Clients(list) => {
             let visible = list.visible();
             let filter = match (list.filtering, list.filter.as_str()) {
@@ -157,6 +186,9 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
             let action = match &list.purpose {
                 Purpose::Delete => "Delete client".into(),
                 Purpose::Link(server) => format!("Client on {server}"),
+                Purpose::Bulk(server) => {
+                    format!("Clients on {server}: {} marked", list.marked.len())
+                }
             };
             let title = format!(
                 " {action} ({}/{}) {filter}",
@@ -167,6 +199,10 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
                 .iter()
                 .map(|c| {
                     let mut spans = vec![c.email.as_str().into(), "  ".into()];
+                    if matches!(list.purpose, Purpose::Bulk(_)) {
+                        let marked = list.marked.contains(&c.email);
+                        spans.insert(0, if marked { "[x] " } else { "[ ] " }.into());
+                    }
                     spans.push(c.comment.as_str().dim());
                     if !c.enable {
                         spans.push("  [disabled]".yellow());
@@ -188,8 +224,11 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
             let style = Style::new().red();
             draw_text(frame, area, " Delete this client? ", style, lines);
         }
-        Screen::Busy { label, .. } => {
-            let lines = vec![format!("{label}...").yellow().into()];
+        Screen::Busy { label, stop, .. } => {
+            let mut lines = vec![format!("{label}...").yellow().into()];
+            if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+                lines.push("Stopping after this client.".into());
+            }
             draw_text(frame, area, " Please wait ", Style::new(), lines);
         }
         Screen::Result {
@@ -212,6 +251,112 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
+}
+
+fn draw_confirm_bulk(frame: &mut Frame, area: Rect, plan: &BulkPlan, yes: bool, selected: usize) {
+    let (mut ready, mut on_main, mut blocked) = (0, 0, 0);
+    let items = plan
+        .items
+        .iter()
+        .map(|item| {
+            let state = match &item.state {
+                BulkState::Ready(add) => {
+                    ready += 1;
+                    let missing = add.servers.iter().filter(|s| !add.existing.contains(s));
+                    let create_on: Vec<_> = std::iter::once(MAIN)
+                        .chain(missing.map(String::as_str))
+                        .collect();
+                    format!("create on {}", create_on.join(", ")).green()
+                }
+                BulkState::OnMain { .. } => {
+                    on_main += 1;
+                    "already on main".dim()
+                }
+                BulkState::Blocked { reason } => {
+                    blocked += 1;
+                    reason.as_str().red()
+                }
+            };
+            ListItem::new(Line::from(vec![
+                item.email.as_str().into(),
+                "  ".into(),
+                state,
+            ]))
+        })
+        .collect();
+    let summary = vec![
+        field(
+            "Group",
+            &format!("{} ({})", plan.group, plan.servers.join(", ")),
+        ),
+        Line::from(format!(
+            "{ready} to create, {on_main} already on main, {blocked} can't be created"
+        )),
+        buttons(yes),
+    ];
+    let [top, bottom] = Layout::vertical([Constraint::Length(5), Constraint::Min(3)]).areas(area);
+    draw_text(
+        frame,
+        top,
+        " Create these subscriptions? ",
+        Style::new(),
+        summary,
+    );
+    draw_list(frame, bottom, " Clients ".into(), items, selected);
+}
+
+fn outcome_label(outcome: &BulkOutcome) -> Span<'static> {
+    match outcome {
+        BulkOutcome::Created { .. } => "created".green(),
+        BulkOutcome::Existing { .. } => "existing".cyan(),
+        BulkOutcome::Failed { .. } => "failed".red(),
+        BulkOutcome::NotAttempted => "not attempted".yellow(),
+    }
+}
+
+fn draw_bulk_results(frame: &mut Frame, area: Rect, results: &[BulkResult], selected: usize) {
+    let items = results
+        .iter()
+        .map(|result| {
+            let info = match &result.outcome {
+                BulkOutcome::Failed { reason } => reason,
+                outcome => outcome.url().unwrap_or_default(),
+            };
+            ListItem::new(Line::from(vec![
+                result.email.as_str().into(),
+                "  ".into(),
+                outcome_label(&result.outcome),
+                "  ".into(),
+                info.dim(),
+            ]))
+        })
+        .collect();
+    let with_link = results.iter().filter(|r| r.outcome.url().is_some());
+    let title = format!(
+        " Subscriptions: {} of {} have a link ",
+        with_link.count(),
+        results.len()
+    );
+    draw_list(frame, area, title, items, selected);
+}
+
+fn draw_bulk_detail(frame: &mut Frame, area: Rect, result: &BulkResult, position: &str) {
+    let mut lines = vec![
+        field("Email", &result.email),
+        field("Name", &result.name),
+        Line::from(vec!["Status: ".dim(), outcome_label(&result.outcome)]),
+        Line::default(),
+    ];
+    let title = format!(" Subscription {position} ");
+    if let Some(url) = result.outcome.url() {
+        lines.push(url.into());
+        if let Some(qr) = Qr::new(url) {
+            return draw_with_qr(frame, area, &title, Style::new(), lines, &qr);
+        }
+    } else if let BulkOutcome::Failed { reason } = &result.outcome {
+        lines.push(reason.as_str().into());
+    }
+    draw_text(frame, area, &title, Style::new(), lines);
 }
 
 /// Puts the code below the text, or beside it if the terminal is too low. A code
@@ -335,9 +480,16 @@ fn help_text(app: &App) -> &'static str {
         Screen::Clients(list) if list.filtering => {
             " Type to filter  Up/Down select  Enter apply  Esc clear"
         }
+        Screen::ConfirmBulk { .. } => " y yes  n/Esc no  h/l switch  Enter choose  j/k scroll",
+        Screen::BulkResults { detail: true, .. } => " j/k next/previous client  h/Esc back",
+        Screen::BulkResults { .. } => " j/k select  l/Enter link and QR code  h/Esc menu",
+        Screen::Clients(list) if matches!(list.purpose, Purpose::Bulk(_)) => {
+            " Space mark  a mark all  j/k select  / filter  l/Enter continue  h/Esc back"
+        }
         Screen::Clients(_) => {
             " j/k select  g/G first/last  Ctrl+D/U page  / filter  l/Enter choose  h/Esc back"
         }
+        Screen::Busy { stop: Some(_), .. } => " Esc stop after the current client",
         Screen::Busy { writing: true, .. } => " Quitting is disabled until this finishes",
         Screen::Busy { .. } => " Ctrl+C quit",
         Screen::Result { .. } => " Enter continue",
@@ -347,11 +499,11 @@ fn help_text(app: &App) -> &'static str {
 #[cfg(test)]
 mod tests {
     use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyCode, style::Color};
-    use xuisub::{AddReport, ServerStatus};
+    use xuisub::{AddReport, BulkItem, ServerStatus};
 
     use super::super::app::{
         Message, Task,
-        tests::{app, client, fill_form, press, type_text},
+        tests::{app, client, fill_form, open_bulk, press, type_text},
     };
     use super::*;
 
@@ -438,6 +590,76 @@ mod tests {
         let mut small = Terminal::new(TestBackend::new(80, 15)).unwrap();
         small.draw(|frame| draw(frame, &app)).unwrap();
         assert!(small.backend().to_string().contains("Enlarge the terminal"));
+    }
+
+    #[test]
+    fn bulk_screens() {
+        let mut app = app();
+        open_bulk(
+            &mut app,
+            vec![client("ann-1", "Ann"), client("bob-1", "Bob")],
+        );
+        type_text(&mut app, " ");
+        let screen = render(&app);
+        assert!(screen.contains("1 marked (2/2)"), "{screen}");
+        assert!(
+            screen.contains("[x] ann-1") && screen.contains("[ ] bob-1"),
+            "{screen}"
+        );
+
+        let item = |email: &str, state| BulkItem {
+            email: email.into(),
+            name: String::new(),
+            state,
+        };
+        let blocked = BulkState::Blocked {
+            reason: "some conflict".into(),
+        };
+        let on_main = BulkState::OnMain {
+            sub_id: "sub".into(),
+        };
+        app.on_message(Message::BulkPlanned(Ok(BulkPlan {
+            group: "private".into(),
+            servers: vec!["nl1".into()],
+            items: vec![item("ann-1", on_main), item("bob-1", blocked)],
+        })));
+        let screen = render(&app);
+        for text in [
+            "0 to create, 1 already on main, 1 can't be created",
+            "ann-1  already on main",
+            "bob-1  some conflict",
+        ] {
+            assert!(screen.contains(text), "{screen}");
+        }
+
+        let url = |n| format!("https://main.example.com:2096/sub/g8o0mhty5exg5b9{n}");
+        let result = |email: &str, outcome| BulkResult {
+            email: email.into(),
+            name: String::new(),
+            outcome,
+        };
+        app.on_message(Message::BulkAdded(Ok(vec![
+            result("ann-1", BulkOutcome::Created { url: url(1) }),
+            result("bob-1", BulkOutcome::Existing { url: url(2) }),
+            result(
+                "cat-1",
+                BulkOutcome::Failed {
+                    reason: "broken".into(),
+                },
+            ),
+            result("dan-1", BulkOutcome::NotAttempted),
+        ])));
+        let screen = render(&app);
+        assert!(screen.contains("2 of 4 have a link"), "{screen}");
+        type_text(&mut app, "l");
+        assert_eq!(scan(&app, 80, 24), Some(url(1)));
+        type_text(&mut app, "j");
+        assert_eq!(scan(&app, 80, 24), Some(url(2)));
+        type_text(&mut app, "j");
+        assert!(render(&app).contains("broken"));
+        assert_eq!(scan(&app, 80, 24), None);
+        type_text(&mut app, "h");
+        assert!(render(&app).contains("> cat-1  failed"));
     }
 
     #[test]

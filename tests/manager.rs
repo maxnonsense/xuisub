@@ -1,9 +1,14 @@
+use std::ops::ControlFlow;
+
 use serde_json::{Value, json};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{any, body_json, header, method, path},
 };
-use xuisub::{AddPlan, Client, Config, Error, Manager, NewClient, NewSubscription};
+use xuisub::{
+    AddPlan, BulkOutcome, BulkPlan, BulkRequest, BulkResult, BulkState, Client, Config, Error,
+    Manager, NewClient, NewSubscription,
+};
 
 const API: &str = "/base/panel/api";
 
@@ -26,7 +31,8 @@ async fn on(server: &MockServer, verb: &str, route: &str, response: ResponseTemp
 
 /// A healthy panel whose subscriptions are at http://<name>.test/sub/.
 async fn panel(name: &str) -> MockServer {
-    let server = MockServer::start().await;
+    // Not from the pool of `MockServer::start`, whose servers keep listening when dropped.
+    let server = MockServer::builder().start().await;
     let inbounds = json!([
         { "id": 1, "protocol": "vless", "tlsFlowCapable": true },
         { "id": 2, "protocol": "mixed" },
@@ -482,5 +488,223 @@ async fn link_validates_input() {
             .await
             .to_string()
             .contains("no subscription ID")
+    );
+}
+
+/// Server a has c1 to c4. c2 is on main already, c3 conflicts on b.
+async fn setup_bulk() -> Setup {
+    let s = setup().await;
+    let all = ["c1", "c2", "c3", "c4"].map(|c| row(c, &format!("sub-{c}")));
+    on(&s.a, "GET", "/clients/list", ok(json!(all))).await;
+    on(
+        &s.main,
+        "GET",
+        "/clients/list",
+        ok(json!([row("c2", "sub-c2")])),
+    )
+    .await;
+    on(
+        &s.b,
+        "GET",
+        "/clients/list",
+        ok(json!([row("c3", "other")])),
+    )
+    .await;
+    s
+}
+
+fn bulk(emails: &[&str]) -> BulkRequest {
+    BulkRequest {
+        server: "a".into(),
+        emails: emails.iter().map(|e| (*e).to_owned()).collect(),
+        group: "both".into(),
+    }
+}
+
+async fn run(s: &Setup, plan: &BulkPlan) -> Vec<BulkResult> {
+    let proceed = |_: xuisub::BulkProgress<'_>| ControlFlow::Continue(());
+    s.manager.add_subscriptions(plan, proceed).await.unwrap()
+}
+
+fn created(client: &str) -> BulkOutcome {
+    BulkOutcome::Created {
+        url: format!("http://main.test/sub/sub-{client}"),
+    }
+}
+
+async fn accept_creation(s: &Setup, clients: &[&str]) {
+    for server in [&s.main, &s.b] {
+        on(server, "POST", "/clients/add", ok(Value::Null)).await;
+    }
+    for client in clients {
+        let links = format!("/clients/{client}/externalLinks");
+        on(&s.main, "POST", &links, ok(Value::Null)).await;
+    }
+}
+
+#[tokio::test]
+async fn bulk_handles_each_client_on_its_own() {
+    let s = setup_bulk().await;
+    accept_creation(&s, &["c1", "c4"]).await;
+    let request = bulk(&["c1", "c2", "c3", "c4", "gone", "c1"]);
+    let plan = s.manager.plan_subscriptions(request).await.unwrap();
+    let states: Vec<_> = plan.items.iter().map(|i| (&*i.email, &i.state)).collect();
+    assert!(matches!(
+        states[..],
+        [
+            ("c1", BulkState::Ready(_)),
+            ("c2", BulkState::OnMain { .. }),
+            ("c3", BulkState::Blocked { .. }),
+            ("c4", BulkState::Ready(_)),
+            ("gone", BulkState::Blocked { .. }),
+        ]
+    ));
+
+    let mut progress = Vec::new();
+    let results = s
+        .manager
+        .add_subscriptions(&plan, |p| {
+            progress.push((p.number, p.total, p.email.to_owned()));
+            ControlFlow::Continue(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(progress, [(1, 2, "c1".into()), (2, 2, "c4".into())]);
+    assert_eq!(results[0].outcome, created("c1"));
+    let url = "http://main.test/sub/sub-c2".to_owned();
+    assert_eq!(results[1].outcome, BulkOutcome::Existing { url });
+    assert!(
+        matches!(&results[2].outcome, BulkOutcome::Failed { reason } if reason.contains("b: c3"))
+    );
+    assert_eq!(results[3].outcome, created("c4"));
+
+    assert!(writes(&s.a).await.is_empty());
+    assert_eq!(writes(&s.b).await, ["/clients/add", "/clients/add"]);
+    // One client list per panel for planning and one for the run.
+    for server in [&s.main, &s.a, &s.b] {
+        let requests = server.received_requests().await.unwrap();
+        let lists = requests
+            .iter()
+            .filter(|r| r.url.path().ends_with("/clients/list"));
+        assert_eq!(lists.count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn bulk_shows_existing_links_without_pool_servers() {
+    let s = setup_bulk().await;
+    let plan = s.manager.plan_subscriptions(bulk(&["c2"])).await.unwrap();
+    s.b.reset().await;
+    let results = run(&s, &plan).await;
+    assert_eq!(
+        results[0].outcome.url(),
+        Some("http://main.test/sub/sub-c2")
+    );
+    assert!(writes(&s.main).await.is_empty());
+}
+
+#[tokio::test]
+async fn bulk_continues_after_a_rolled_back_client() {
+    let s = setup_bulk().await;
+    accept_creation(&s, &["c4"]).await;
+    let bad = "/clients/c1/externalLinks";
+    on(&s.main, "POST", bad, refused("bad link")).await;
+    let plan = s
+        .manager
+        .plan_subscriptions(bulk(&["c1", "c4"]))
+        .await
+        .unwrap();
+    let results = run(&s, &plan).await;
+    assert!(
+        matches!(&results[0].outcome, BulkOutcome::Failed { reason } if reason.contains("bad link"))
+    );
+    assert_eq!(results[1].outcome, created("c4"));
+    assert!(writes(&s.a).await.is_empty());
+}
+
+#[tokio::test]
+async fn bulk_stops_when_a_server_goes_down() {
+    let s = setup_bulk().await;
+    accept_creation(&s, &["c1", "c4"]).await;
+    let plan = s
+        .manager
+        .plan_subscriptions(bulk(&["c1", "c2", "c4"]))
+        .await
+        .unwrap();
+    let mut b = Some(s.b);
+    let results = s
+        .manager
+        .add_subscriptions(&plan, |_| {
+            drop(b.take()); // connections are refused from now on
+            ControlFlow::Continue(())
+        })
+        .await
+        .unwrap();
+    let BulkOutcome::Failed { reason } = &results[0].outcome else {
+        panic!("{results:?}")
+    };
+    assert!(reason.contains("unreachable"), "{reason}");
+    assert!(matches!(results[1].outcome, BulkOutcome::Existing { .. }));
+    assert_eq!(results[2].outcome, BulkOutcome::NotAttempted);
+    assert!(writes(&s.main).await.is_empty());
+}
+
+#[tokio::test]
+async fn bulk_can_be_stopped() {
+    let s = setup_bulk().await;
+    accept_creation(&s, &["c1", "c4"]).await;
+    let plan = s
+        .manager
+        .plan_subscriptions(bulk(&["c1", "c4"]))
+        .await
+        .unwrap();
+    let stop_at_second = |p: xuisub::BulkProgress<'_>| match p.number {
+        1 => ControlFlow::Continue(()),
+        _ => ControlFlow::Break(()),
+    };
+    let results = s
+        .manager
+        .add_subscriptions(&plan, stop_at_second)
+        .await
+        .unwrap();
+    assert_eq!(results[0].outcome, created("c1"));
+    assert_eq!(results[1].outcome, BulkOutcome::NotAttempted);
+    assert_eq!(writes(&s.b).await, ["/clients/add"]);
+}
+
+#[tokio::test]
+async fn bulk_skips_clients_that_changed_since_the_plan() {
+    let s = setup_bulk().await;
+    accept_creation(&s, &["c1", "c4"]).await;
+    let mut plan = s
+        .manager
+        .plan_subscriptions(bulk(&["c1", "c4"]))
+        .await
+        .unwrap();
+    // As if c1 had been on b when the plan was made.
+    let BulkState::Ready(add) = &mut plan.items[0].state else {
+        panic!("{plan:?}")
+    };
+    add.existing.push("b".into());
+    let results = run(&s, &plan).await;
+    assert!(
+        matches!(&results[0].outcome, BulkOutcome::Failed { reason } if reason.contains("changed"))
+    );
+    assert_eq!(results[1].outcome, created("c4"));
+    assert_eq!(writes(&s.b).await, ["/clients/add"]);
+}
+
+#[tokio::test]
+async fn bulk_plan_needs_all_servers() {
+    let s = setup_bulk().await;
+    s.b.reset().await;
+    let error = s
+        .manager
+        .plan_subscriptions(bulk(&["c1"]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Unavailable(f) if names(f) == ["b"]),
+        "{error}"
     );
 }

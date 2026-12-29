@@ -7,12 +7,13 @@ mod ui;
 
 use std::{
     io,
-    sync::{Arc, mpsc},
+    ops::ControlFlow,
+    sync::{Arc, atomic::Ordering, mpsc},
     time::Duration,
 };
 
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
-use xuisub::Manager;
+use xuisub::{BulkProgress, Manager};
 
 use app::{App, Message, Task};
 
@@ -23,7 +24,7 @@ pub fn run(manager: Manager) -> io::Result<()> {
     let manager = Arc::new(manager);
     let (sender, receiver) = mpsc::channel();
     let start = |task: Task| {
-        let job = runtime.spawn(perform(manager.clone(), task));
+        let job = runtime.spawn(perform(manager.clone(), task, sender.clone()));
         let sender = sender.clone();
         runtime.spawn(async move {
             let message = job
@@ -54,7 +55,7 @@ pub fn run(manager: Manager) -> io::Result<()> {
     })
 }
 
-async fn perform(manager: Arc<Manager>, task: Task) -> Message {
+async fn perform(manager: Arc<Manager>, task: Task, sender: mpsc::Sender<Message>) -> Message {
     match task {
         Task::Check => Message::Checked(manager.check_servers().await),
         Task::List => Message::Listed(manager.list_clients().await),
@@ -63,6 +64,18 @@ async fn perform(manager: Arc<Manager>, task: Task) -> Message {
         Task::Add(plan) => {
             let result = manager.add_client(&plan).await;
             Message::Added(plan, result)
+        }
+        Task::PlanBulk(request) => Message::BulkPlanned(manager.plan_subscriptions(request).await),
+        Task::AddBulk(plan, stop) => {
+            let on_progress = |p: BulkProgress<'_>| {
+                if stop.load(Ordering::Relaxed) {
+                    return ControlFlow::Break(());
+                }
+                let step = format!("Creating {} of {}: {}", p.number, p.total, p.email);
+                let _ = sender.send(Message::Progress(step));
+                ControlFlow::Continue(())
+            };
+            Message::BulkAdded(manager.add_subscriptions(&plan, on_progress).await)
         }
         Task::Delete(client) => Message::Deleted(manager.delete_client(&client).await),
     }
